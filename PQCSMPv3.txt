@@ -1,0 +1,143 @@
+#!/usr/bin/env python3
+
+# Post-Quantum Secure Messaging POC (Optimized v3)
+# Uses ML-KEM-512 (NIST FIPS 203) + HKDF-SHA256 with full context binding + AES-256-GCM
+# Improvements over previous versions:
+# - Robust hex input handling with friendly error messages and retries
+# - HKDF context now includes Alice's public key + KEM ciphertext for explicit binding and stronger security
+# - Bidirectional messaging demo with user-input messages (one round trip: Bob → Alice → Bob)
+# - Shared secret equality checked programmatically (both values are in scope)
+# - Added comments on performance and nonce safety
+# - NOTE: This uses the pure-Python kyber_py reference implementation for educational clarity.
+#   It is significantly slower than real-world deployments (hundreds of ms per operation).
+#   Production mobile apps should use optimized libraries like liboqs (with ARM NEON/SIMD)
+#   which reduce ML-KEM-512 operations to <1 ms on modern phone CPUs.
+
+from kyber_py.ml_kem import ML_KEM_512
+from Crypto.Cipher import AES
+from Crypto.Random import get_random_bytes
+from Crypto.Protocol.KDF import HKDF
+from Crypto.Hash import SHA256
+
+def safe_hex_input(prompt: str) -> bytes:
+    """Robustly read hex input with validation and retry."""
+    while True:
+        try:
+            hex_str = input(prompt).strip()
+            if not hex_str:
+                print("    [Error] Empty input. Please try again.")
+                continue
+            return bytes.fromhex(hex_str)  # fromhex ignores whitespace
+        except ValueError:
+            print("    [Error] Invalid hex string. Please paste exactly as printed and try again.")
+
+def derive_aes_key(shared_secret: bytes, pk: bytes, kem_ct: bytes) -> bytes:
+    """Derive AES-256-GCM key using HKDF-SHA256 with full context binding."""
+    context = b"ML-KEM-512 derived AES-256-GCM key - Secure Messaging POC v3" + pk + kem_ct
+    return HKDF(
+        shared_secret,
+        key_len=32,
+        salt=None,
+        hashmod=SHA256,
+        context=context
+    )
+
+def encrypt_message(key: bytes, message: str) -> bytes:
+    """Encrypt with AES-256-GCM. Returns: nonce (12) || tag (16) || ciphertext.
+       Nonce is randomly generated each call — never reuse (key, nonce) pairs."""
+    plaintext = message.encode('utf-8')
+    nonce = get_random_bytes(12)  # 96-bit nonce (GCM recommended)
+    cipher = AES.new(key, AES.MODE_GCM, nonce=nonce)
+    ciphertext, tag = cipher.encrypt_and_digest(plaintext)
+    return nonce + tag + ciphertext
+
+def decrypt_message(key: bytes, encrypted: bytes) -> str:
+    """Decrypt and verify AES-256-GCM payload."""
+    if len(encrypted) < 28:
+        raise ValueError("Invalid payload: too short (need nonce+tag+ciphertext)")
+    
+    nonce = encrypted[:12]
+    tag = encrypted[12:28]
+    ciphertext = encrypted[28:]
+    
+    cipher = AES.new(key, AES.MODE_GCM, nonce=nonce)
+    plaintext = cipher.decrypt_and_verify(ciphertext, tag)
+    return plaintext.decode('utf-8')
+
+# === Main Demo ===
+
+print("=== Post-Quantum Secure Messaging POC (Optimized) ===")
+print("Using ML-KEM-512 + HKDF-SHA256 (bound context) + AES-256-GCM\n")
+
+# Step 1: Alice generates keypair
+print("Alice generates ML-KEM-512 keypair...")
+alice_pk, alice_sk = ML_KEM_512.keygen()
+print("Alice's public encapsulation key (COPY and PASTE to Bob):")
+print(alice_pk.hex())
+print("\n(In a real app: send this public key over any channel)\n")
+
+# Step 2: Bob's actions (encapsulation + first message)
+print("=== Bob's turn ===")
+alice_pk_bob = safe_hex_input("Paste Alice's public key (hex): ")
+
+shared_secret_bob, kem_ciphertext = ML_KEM_512.encaps(alice_pk_bob)
+print("\nKEM ciphertext (COPY and PASTE to Alice):")
+print(kem_ciphertext.hex())
+print("\nBob's derived shared secret:", shared_secret_bob.hex())
+
+message_bob = input("\nBob, enter your message to Alice (or press Enter for default): ").strip()
+if not message_bob:
+    message_bob = "Hello from Bob! This message is quantum-secure via ML-KEM-512 + AES-256-GCM."
+
+aes_key_bob = derive_aes_key(shared_secret_bob, alice_pk_bob, kem_ciphertext)
+encrypted_bob = encrypt_message(aes_key_bob, message_bob)
+print("\nEncrypted payload to Alice (nonce || tag || ciphertext) — COPY and PASTE:")
+print(encrypted_bob.hex())
+
+# Step 3: Alice's actions (decapsulation + receive + reply)
+print("\n=== Alice's turn ===")
+kem_ciphertext_alice = safe_hex_input("Paste Bob's KEM ciphertext (hex): ")
+
+shared_secret_alice = ML_KEM_512.decaps(alice_sk, kem_ciphertext_alice)
+print("\nAlice's derived shared secret:", shared_secret_alice.hex())
+
+if shared_secret_alice != shared_secret_bob:
+    raise ValueError("Shared secrets do NOT match — key exchange failed!")
+
+print("\nSUCCESS: Shared secrets match! Quantum-safe key exchange complete.\n")
+
+encrypted_bob_alice = safe_hex_input("Paste Bob's encrypted payload (hex): ")
+
+aes_key_alice = derive_aes_key(shared_secret_alice, alice_pk, kem_ciphertext_alice)
+try:
+    decrypted_bob = decrypt_message(aes_key_alice, encrypted_bob_alice)
+    print(f"\nAlice received: '{decrypted_bob}'")
+    print("   → Message authenticity verified!")
+except ValueError as e:
+    print(f"\nDecryption/authenticity check failed: {e}")
+    print("   (Possible tampering or wrong key)")
+
+# Alice sends reply
+message_alice = input("\nAlice, enter your reply to Bob (or press Enter for default): ").strip()
+if not message_alice:
+    message_alice = "Hello back from Alice! Quantum-secure reply confirmed."
+
+encrypted_alice = encrypt_message(aes_key_alice, message_alice)
+print("\nAlice's encrypted reply (COPY and PASTE to Bob):")
+print(encrypted_alice.hex())
+
+# Step 4: Back to Bob (receive reply)
+print("\n=== Back to Bob ===")
+encrypted_alice_bob = safe_hex_input("Paste Alice's encrypted reply (hex): ")
+
+try:
+    decrypted_alice = decrypt_message(aes_key_bob, encrypted_alice_bob)
+    print(f"\nBob received: '{decrypted_alice}'")
+    print("   → Reply authenticity verified!")
+    print("\nBidirectional secure messaging demo successful!")
+except ValueError as e:
+    print(f"\nReply decryption/authenticity check failed: {e}")
+
+print("\n=== POC Complete ===")
+print("You now have a quantum-resistant shared key and demonstrated confidential + authenticated messaging.")
+print("For ongoing chat, repeat the encryption/decryption steps manually using the same keys.")
